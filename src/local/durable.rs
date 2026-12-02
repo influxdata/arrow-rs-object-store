@@ -24,7 +24,9 @@ use std::ffi::{OsStr, OsString};
 
 use nix::errno::Errno;
 
-use super::dir_cache::{self, DirCache, DirError, DirHandle};
+#[cfg(test)]
+use super::dir_cache::Refusal;
+use super::dir_cache::{self, CreateStaging, DirCache, DirError, DirHandle};
 use super::*;
 
 /// Errors of one attempt of an operation: a stale handle (the operation is retried) or a final
@@ -305,7 +307,8 @@ fn put_result(metadata: Metadata) -> PutResult {
 }
 
 /// Writes `payload` to a staging file in `path`'s directory, syncs and closes it, and publishes
-/// it as `path` by rename (`Overwrite`) or hard link (`Create`).
+/// it as `path`: by rename for `Overwrite` ([`put_named`]); for `Create` by hard link of an
+/// unnamed file where the store can ([`put_create`]), else of a named staging entry.
 pub(super) fn put(
     config: &Config,
     best_effort_root: bool,
@@ -316,27 +319,199 @@ pub(super) fn put(
     let cache = &config.dirs;
     let (rel_parent, name) = split(cache, path)?;
     let metadata = retrying(cache, rel_parent, || {
-        let chain = cache.resolve(rel_parent, true, best_effort_root)?;
+        let (chain, parent_existed) = cache.resolve_marked(rel_parent, true, best_effort_root)?;
         let parent = last(&chain);
-        let published = stage_file(cache, parent, name, path).and_then(|(mut file, staging)| {
-            let staging_path = staging.path();
-            write_payload(&mut file, &payload)
-                .map_err(|source| Error::UnableToCopyDataToFile { source })?;
-            let metadata = staged_metadata(&file, &staging_path)?;
-            sync_and_close(file, &staging_path, true)?;
-            let rename_error = |source| Error::UnableToRenameFile { source };
-            staging.publish(mode, name).map_err(|e| match mode {
-                PutMode::Create => exists_or(e, path, rename_error),
-                _ => rename_error(e.into()),
-            })?;
-            Ok(metadata)
-        });
         match mode {
-            PutMode::Create => synced_create(&chain, published),
-            _ => synced(&chain, published),
+            PutMode::Create => {
+                let published = put_create(cache, parent, parent_existed, name, path, &payload);
+                synced_create(&chain, published)
+            }
+            _ => synced(&chain, put_named(cache, parent, name, path, &payload, mode)),
         }
     })?;
     Ok(put_result(metadata))
+}
+
+/// Writes `payload` to a named staging file in `parent` and publishes it as `name` by rename
+/// (`Overwrite`) or hard link (`Create`).
+fn put_named(
+    cache: &DirCache,
+    parent: &Arc<DirHandle>,
+    name: &OsStr,
+    path: &std::path::Path,
+    payload: &PutPayload,
+    mode: &PutMode,
+) -> Result<Metadata, Attempt> {
+    let (mut file, staging) = stage_file(cache, parent, name, path)?;
+    let staging_path = staging.path();
+    write_payload(&mut file, payload).map_err(|source| Error::UnableToCopyDataToFile { source })?;
+    let metadata = staged_metadata(&file, &staging_path)?;
+    sync_and_close(file, &staging_path, true)?;
+    let rename_error = |source| Error::UnableToRenameFile { source };
+    staging.publish(mode, name).map_err(|e| match mode {
+        PutMode::Create => exists_or(e, path, rename_error),
+        _ => rename_error(e.into()),
+    })?;
+    Ok(metadata)
+}
+
+/// A create-mode put: through an unnamed file when `parent` existed before this call and the
+/// store's [`CreateStaging`] allows it, else through a named staging entry. A directory this call
+/// made is empty and new, and takes the named route.
+///
+/// A step the unnamed route finds refused is remembered for the store, but only once the route
+/// fallen back to has succeeded in this call ([`CreateStaging`]). Until then every call pays the
+/// refused attempt, which has written and fsynced the payload once already.
+fn put_create(
+    cache: &DirCache,
+    parent: &Arc<DirHandle>,
+    parent_existed: bool,
+    name: &OsStr,
+    path: &std::path::Path,
+    payload: &PutPayload,
+) -> Result<Metadata, Attempt> {
+    let staging = cache.create_staging();
+    let refused = if parent_existed && staging != CreateStaging::Named {
+        match put_unnamed(cache, parent, name, path, payload, staging)? {
+            Unnamed::Linked(metadata, refused) => {
+                if !refused.is_empty() {
+                    cache.downgrade_create_staging(
+                        CreateStaging::UnnamedViaProc,
+                        parent.path(),
+                        &refused,
+                    );
+                }
+                return Ok(metadata);
+            }
+            Unnamed::Refused(causes) => Some(causes),
+        }
+    } else {
+        None
+    };
+    #[cfg(test)]
+    cache.record_route(CreateStaging::Named);
+    let metadata = put_named(cache, parent, name, path, payload, &PutMode::Create)?;
+    if let Some(causes) = refused {
+        cache.downgrade_create_staging(CreateStaging::Named, parent.path(), &causes);
+    }
+    Ok(metadata)
+}
+
+/// The outcome of [`put_unnamed`] short of an error.
+enum Unnamed {
+    /// Published; with the errno that refused linking by descriptor when the procfs route did
+    /// it instead.
+    Linked(Metadata, Vec<Errno>),
+    /// Nothing published, the directory unchanged: `O_TMPFILE` is unsupported, or linking by
+    /// descriptor and through `/proc/self/fd` were both refused, with these errnos in that order.
+    Refused(Vec<Errno>),
+}
+
+/// Writes `payload` to an unnamed file (`O_TMPFILE`) in `parent`, syncs it and links it in as
+/// `name`, `AlreadyExists` when `name` exists: no staging entry is made, fsynced or unlinked, and
+/// the file is gone with its descriptor if the link fails. A close error after the link leaves
+/// `name` published, as a failed directory fsync does. The directories are fsynced by the caller
+/// ([`synced_create`]), on `AlreadyExists` too.
+///
+/// Until the link, `parent` has no entry of this call's. A `delete` with automatic cleanup that
+/// finds it empty meanwhile removes it; the link then reports the handle stale, and the retry
+/// recreates the directory and writes the payload again. The result is the same.
+fn put_unnamed(
+    cache: &DirCache,
+    parent: &Arc<DirHandle>,
+    name: &OsStr,
+    path: &std::path::Path,
+    payload: &PutPayload,
+    staging: CreateStaging,
+) -> Result<Unnamed, Attempt> {
+    let mut file = match create_unnamed(cache, parent) {
+        Ok(file) => file,
+        // `O_TMPFILE` needs the file system's support, and the kernel's.
+        Err(e @ (Errno::EOPNOTSUPP | Errno::EISDIR | Errno::EINVAL)) => {
+            return Ok(Unnamed::Refused(vec![e]));
+        }
+        Err(e) => {
+            return Err(entry_error(cache, parent, e, |source| {
+                Error::UnableToOpenFile {
+                    source,
+                    path: path.to_path_buf(),
+                }
+            }));
+        }
+    };
+    write_payload(&mut file, payload).map_err(|source| Error::UnableToCopyDataToFile { source })?;
+    let metadata = staged_metadata(&file, path)?;
+    sync_file(&file, path)?;
+    let mut via_proc = staging == CreateStaging::UnnamedViaProc;
+    let mut refused = Vec::new();
+    #[cfg(test)]
+    let route = |via_proc| {
+        if via_proc {
+            CreateStaging::UnnamedViaProc
+        } else {
+            CreateStaging::Unnamed
+        }
+    };
+    while let Err(e) = link_unnamed(cache, parent, &file, name, via_proc) {
+        // Before anything else: a removed directory reports `ENOENT` too.
+        if let Some(stale) = cache.stale(parent, e) {
+            return Err(stale.into());
+        }
+        match e {
+            Errno::EEXIST => {
+                #[cfg(test)]
+                cache.record_route(route(via_proc));
+                return Err(
+                    exists_or(e, path, |source| Error::UnableToRenameFile { source }).into(),
+                );
+            }
+            // Refused, the directory being there: linking by descriptor may need a privilege the
+            // process lacks (`ENOENT`, `EPERM`); `/proc` may be missing (`ENOENT`) or restricted.
+            Errno::ENOENT | Errno::EPERM | Errno::EACCES if !via_proc => {
+                via_proc = true;
+                refused.push(e);
+            }
+            Errno::ENOENT | Errno::EPERM | Errno::EACCES => {
+                refused.push(e);
+                return Ok(Unnamed::Refused(refused));
+            }
+            e => return Err(Error::UnableToRenameFile { source: e.into() }.into()),
+        }
+    }
+    #[cfg(test)]
+    cache.record_route(route(via_proc));
+    close_file(file).map_err(|source| Error::UnableToCopyDataToFile { source })?;
+    Ok(Unnamed::Linked(metadata, refused))
+}
+
+fn create_unnamed(cache: &DirCache, parent: &DirHandle) -> nix::Result<File> {
+    #[cfg(test)]
+    if cache.refuses(Refusal::Open) {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    #[cfg(not(test))]
+    let _ = cache;
+    dir_cache::create_unnamed(parent)
+}
+
+fn link_unnamed(
+    cache: &DirCache,
+    parent: &DirHandle,
+    file: &File,
+    name: &OsStr,
+    via_proc: bool,
+) -> nix::Result<()> {
+    #[cfg(test)]
+    if cache.refuses(if via_proc {
+        Refusal::Link
+    } else {
+        Refusal::LinkByFd
+    }) {
+        return Err(Errno::ENOENT);
+    }
+    #[cfg(not(test))]
+    let _ = cache;
+    dir_cache::link_unnamed(parent, file, name, via_proc)
 }
 
 /// Hard-links `from` to `to`, via a staging link and a rename for `Overwrite`.

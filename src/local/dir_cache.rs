@@ -27,9 +27,9 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 
 use nix::errno::Errno;
@@ -55,6 +55,54 @@ const DIR_FLAGS: OFlag = OFlag::O_RDONLY
 /// A directory's identity: device and inode.
 type Inode = (u64, u64);
 
+/// How a create-mode put into a directory that already existed stages its file. Chosen per
+/// store and only ever downgraded, when the kernel, the file system or the process's privileges
+/// refuse a step (`O_TMPFILE` needs the file system's support; linking by descriptor may need a
+/// privilege): a refused attempt per call would cost every create a syscall. A downgrade is
+/// committed only once the route the call fell back to has succeeded in that same call, so a
+/// failure of the call itself (a permission changed under it, a stale directory) leaves the
+/// choice alone.
+///
+/// A rule that refuses only one step for good (an LSM policy on links by descriptor, say) still
+/// downgrades the store: correct, and not optimized further. An operator's `chmod` between the
+/// file's creation and its link fails the call, with no downgrade, since the fallback fails too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(super) enum CreateStaging {
+    /// An unnamed file (`O_TMPFILE`) linked in by its descriptor.
+    Unnamed = 0,
+    /// An unnamed file linked in through `/proc/self/fd`, when linking by descriptor needs a
+    /// privilege the process lacks.
+    UnnamedViaProc = 1,
+    /// A named `name#N` entry, as the other modes stage.
+    Named = 2,
+}
+
+impl CreateStaging {
+    fn from_u8(mode: u8) -> Self {
+        match mode {
+            0 => Self::Unnamed,
+            1 => Self::UnnamedViaProc,
+            _ => Self::Named,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) type MkdirHook = Box<dyn FnMut(&Path) + Send>;
+
+/// A step of the unnamed staging a test makes fail.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// `O_TMPFILE` is unsupported.
+    Open,
+    /// Linking by descriptor is refused; the procfs route is not.
+    LinkByFd,
+    /// Both ways of linking are refused.
+    Link,
+}
+
 /// Why an operation through the cache failed.
 #[derive(Debug)]
 pub(super) enum DirError {
@@ -76,9 +124,20 @@ pub(super) struct DirCache {
     inner: Mutex<Inner>,
     /// Whether the directory holding the root was fsynced since the root was opened.
     root_parent_synced: AtomicBool,
+    /// The [`CreateStaging`] of this store.
+    create_staging: AtomicU8,
     /// Makes every `ENOENT` look like a removed directory.
     #[cfg(test)]
     force_stale: AtomicBool,
+    #[cfg(test)]
+    refuse: Mutex<Option<Refusal>>,
+    /// The staging each create-mode put published (or found its name taken) through.
+    #[cfg(test)]
+    routes: Mutex<Vec<CreateStaging>>,
+    /// Runs with the directory about to be made, between the open that found it missing and the
+    /// `mkdirat`.
+    #[cfg(test)]
+    before_mkdir: Mutex<Option<MkdirHook>>,
 }
 
 struct Inner {
@@ -271,14 +330,82 @@ impl DirCache {
                 clock: VecDeque::new(),
             }),
             root_parent_synced: AtomicBool::new(false),
+            create_staging: AtomicU8::new(CreateStaging::Unnamed as u8),
             #[cfg(test)]
             force_stale: AtomicBool::new(false),
+            #[cfg(test)]
+            refuse: Mutex::new(None),
+            #[cfg(test)]
+            routes: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            before_mkdir: Mutex::new(None),
         }
     }
 
     #[cfg(test)]
     pub(super) fn force_stale(&self, on: bool) {
         self.force_stale.store(on, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn refuse(&self, step: Option<Refusal>) {
+        *self.refuse.lock() = step;
+    }
+
+    /// Whether a test makes `step` fail.
+    #[cfg(test)]
+    pub(super) fn refuses(&self, step: Refusal) -> bool {
+        match *self.refuse.lock() {
+            Some(Refusal::Link) => matches!(step, Refusal::LinkByFd | Refusal::Link),
+            Some(refused) => refused == step,
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_route(&self, route: CreateStaging) {
+        self.routes.lock().push(route);
+    }
+
+    /// The routes recorded so far, oldest first; cleared.
+    #[cfg(test)]
+    pub(super) fn take_routes(&self) -> Vec<CreateStaging> {
+        std::mem::take(&mut *self.routes.lock())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_before_mkdir(&self, hook: Option<MkdirHook>) {
+        *self.before_mkdir.lock() = hook;
+    }
+
+    pub(super) fn create_staging(&self) -> CreateStaging {
+        CreateStaging::from_u8(self.create_staging.load(Ordering::Relaxed))
+    }
+
+    /// Downgrades the store's create-mode staging to `to`, after the route it names succeeded in
+    /// `dir` where the routes before it were refused with `causes`. A further downgrade another
+    /// call committed meanwhile stays. The one call that moves the store warns, once per step: a
+    /// downgrade should be rare, and an operator should know of it.
+    pub(super) fn downgrade_create_staging(&self, to: CreateStaging, dir: &Path, causes: &[Errno]) {
+        let from =
+            CreateStaging::from_u8(self.create_staging.fetch_max(to as u8, Ordering::Relaxed));
+        if from < to {
+            let error = causes
+                .iter()
+                .map(|e| io::Error::from(*e).to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+            tracing::warn!(
+                root = %self.root.display(),
+                dir = %dir.display(),
+                error = %error,
+                from = ?from,
+                to = ?to,
+                "local object store downgraded its create-only put staging; writes stay correct, \
+                 but this store no longer stages create-only puts as unnamed (O_TMPFILE) files \
+                 until it is recreated"
+            );
+        }
     }
 
     /// `ENOENT` from an entry operation through `dir` means the directory is gone (every entry
@@ -340,7 +467,22 @@ impl DirCache {
         create: bool,
         best_effort_root: bool,
     ) -> Result<Vec<Arc<DirHandle>>, DirError> {
+        self.resolve_marked(rel, create, best_effort_root)
+            .map(|(chain, _)| chain)
+    }
+
+    /// [`resolve`](Self::resolve), also telling whether `rel` itself existed before this call:
+    /// it was cached or opened as is, rather than made here (or found made by another call
+    /// between the open that missed it and the `mkdirat`). The root always counts as existing,
+    /// also when this call recreated it.
+    pub(super) fn resolve_marked(
+        &self,
+        rel: &Path,
+        create: bool,
+        best_effort_root: bool,
+    ) -> Result<(Vec<Arc<DirHandle>>, bool), DirError> {
         let mut chain = vec![self.root_handle(best_effort_root)?];
+        let mut existed = true;
         let mut key = PathBuf::new();
         for component in rel.components() {
             let Component::Normal(name) = component else {
@@ -349,7 +491,10 @@ impl DirCache {
             key.push(name);
             let parent = chain.last().expect("the root is always present");
             match self.child(parent, &key, name, create) {
-                Ok(handle) => chain.push(handle),
+                Ok((handle, found)) => {
+                    chain.push(handle);
+                    existed = found;
+                }
                 Err(e) => {
                     // Directories this call created would otherwise keep their parents dirty,
                     // and dirty handles are never evicted.
@@ -360,7 +505,7 @@ impl DirCache {
                 }
             }
         }
-        Ok(chain)
+        Ok((chain, existed))
     }
 
     /// The cached handles from the root down `rel` as far as they reach, and the rest of `rel`.
@@ -528,17 +673,19 @@ impl DirCache {
         }
     }
 
-    /// The handle for `key`, the entry `name` of `parent`. A cached handle opened under another
-    /// directory than `parent` is not it: the one it was opened under was removed or replaced.
+    /// The handle for `key`, the entry `name` of `parent`, and whether the directory existed
+    /// before this call (see [`resolve_marked`](Self::resolve_marked)). A cached handle opened
+    /// under another directory than `parent` is not it: the one it was opened under was removed
+    /// or replaced.
     pub(super) fn child(
         &self,
         parent: &Arc<DirHandle>,
         key: &Path,
         name: &OsStr,
         create: bool,
-    ) -> Result<Arc<DirHandle>, DirError> {
+    ) -> Result<(Arc<DirHandle>, bool), DirError> {
         if let Some(handle) = self.cached_child(parent, key) {
-            return Ok(handle);
+            return Ok((handle, true));
         }
         let path = parent.path.join(name);
         let open_error = |e: Errno| {
@@ -548,11 +695,17 @@ impl DirCache {
             })
         };
         let mut attempts = 0;
+        let mut existed = true;
         let fd = loop {
             match open_dir(&parent.fd, name) {
                 Ok(fd) => break fd,
                 Err(Errno::ENOENT) if create => {}
                 Err(e) => return Err(open_error(e)),
+            }
+            existed = false;
+            #[cfg(test)]
+            if let Some(hook) = self.before_mkdir.lock().as_mut() {
+                hook(&path);
             }
             // The entry change is recorded on the parent before it becomes visible.
             let made = parent
@@ -589,14 +742,14 @@ impl DirCache {
         let existing = inner.dirs.get(key).cloned();
         if let Some(existing) = existing {
             if existing.parent == Some(parent.inode) {
-                return Ok(existing);
+                return Ok((existing, existed));
             }
             // The cached handle was opened under another directory of this name. If that one
             // still exists, `parent` is the one that was moved away, and the cached handle is the
             // right one for this path; this one serves the chain without being cached.
             drop(inner);
             if !existing.is_removed() && existing.is_current() {
-                return Ok(handle);
+                return Ok((handle, existed));
             }
             inner = self.inner.lock();
             if !inner
@@ -604,14 +757,14 @@ impl DirCache {
                 .get(key)
                 .is_some_and(|cached| Arc::ptr_eq(cached, &existing))
             {
-                return Ok(handle);
+                return Ok((handle, existed));
             }
         }
         let evicted = inner.insert(key.to_path_buf(), Arc::clone(&handle));
         drop(inner);
         // Closes the descriptors, outside the lock.
         drop(evicted);
-        Ok(handle)
+        Ok((handle, existed))
     }
 }
 
@@ -696,6 +849,38 @@ pub(super) fn create_new(dir: &DirHandle, name: &OsStr) -> nix::Result<File> {
     let flags = OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC;
     dir.change(|fd| openat(fd, name, flags, Mode::from_bits_truncate(0o666)))
         .map(File::from)
+}
+
+/// Creates an unnamed file in `dir`, for reading and writing, that [`link_unnamed`] gives a name.
+/// Until then nothing in `dir` changes, and dropping the file removes it.
+pub(super) fn create_unnamed(dir: &DirHandle) -> nix::Result<File> {
+    let flags = OFlag::O_TMPFILE | OFlag::O_RDWR | OFlag::O_CLOEXEC;
+    uninterrupted(|| openat(&dir.fd, ".", flags, Mode::from_bits_truncate(0o666))).map(File::from)
+}
+
+/// Links the unnamed `file` into `dir` as `name` (`EEXIST` when `name` exists): by its
+/// descriptor, or with `via_proc` through its `/proc/self/fd` entry, the way for a process that
+/// lacks a privilege the kernel wants for linking by descriptor. `/proc` is taken to be procfs.
+pub(super) fn link_unnamed(
+    dir: &DirHandle,
+    file: &File,
+    name: &OsStr,
+    via_proc: bool,
+) -> nix::Result<()> {
+    dir.change(|fd| {
+        if via_proc {
+            let proc_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+            linkat(
+                AT_FDCWD,
+                proc_path.as_str(),
+                fd,
+                name,
+                AtFlags::AT_SYMLINK_FOLLOW,
+            )
+        } else {
+            linkat(file, "", fd, name, AtFlags::AT_EMPTY_PATH)
+        }
+    })
 }
 
 /// Records a change on `dir` that nothing made, so the next chain fsync covers `dir`: for an
