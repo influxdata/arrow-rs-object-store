@@ -282,6 +282,21 @@ fn synced<T, E: From<DirError>>(chain: &[Arc<DirHandle>], result: Result<T, E>) 
     Ok(value)
 }
 
+/// [`synced`] for a create-mode publish (put, copy, and so `rename_if_not_exists`): on
+/// `AlreadyExists` every directory of `chain` is recorded as changed and fsynced, and a failed
+/// fsync replaces the error. The entry found may be an earlier attempt's whose fsync failed, or
+/// another writer's not yet durable, as may the directories that attempt created; the caller may
+/// adopt the entry as its own write, and from another store or after a restart the handles are
+/// clean, so nothing else would fsync them.
+fn synced_create<T>(chain: &[Arc<DirHandle>], result: Result<T, Attempt>) -> Result<T, Attempt> {
+    if let Err(Attempt::Failed(crate::Error::AlreadyExists { .. })) = &result {
+        chain.iter().for_each(|dir| dir_cache::mark_changed(dir));
+        dir_cache::sync_chain(chain)?;
+        return result;
+    }
+    synced(chain, result)
+}
+
 fn put_result(metadata: Metadata) -> PutResult {
     PutResult {
         e_tag: Some(get_etag(&metadata)),
@@ -316,7 +331,10 @@ pub(super) fn put(
             })?;
             Ok(metadata)
         });
-        synced(&chain, published)
+        match mode {
+            PutMode::Create => synced_create(&chain, published),
+            _ => synced(&chain, published),
+        }
     })?;
     Ok(put_result(metadata))
 }
@@ -359,7 +377,10 @@ pub(super) fn copy(
                 .into()
             }
         });
-        synced(&chain, linked)
+        match mode {
+            CopyMode::Create => synced_create(&chain, linked),
+            CopyMode::Overwrite => synced(&chain, linked),
+        }
     })
 }
 

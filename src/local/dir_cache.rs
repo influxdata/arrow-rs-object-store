@@ -199,6 +199,8 @@ impl DirHandle {
             }
         }
         self.fd.sync_all()?;
+        #[cfg(test)]
+        super::tests::probes::record_sync(&self.path);
         let mut state = self.state.lock();
         state.synced = state.synced.max(covered);
         Ok(())
@@ -672,6 +674,12 @@ pub(super) fn create_new(dir: &DirHandle, name: &OsStr) -> nix::Result<File> {
     let flags = OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC;
     dir.change(|fd| openat(fd, name, flags, Mode::from_bits_truncate(0o666)))
         .map(File::from)
+}
+
+/// Records a change on `dir` that nothing made, so the next chain fsync covers `dir`: for an
+/// entry found in place that may be an earlier attempt's whose fsync failed.
+pub(super) fn mark_changed(dir: &DirHandle) {
+    let _ = dir.change(|_| Ok::<(), Errno>(()));
 }
 
 /// Renames `from` in `from_dir` to `to` in `to_dir`, recording the change on both.

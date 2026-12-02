@@ -378,6 +378,10 @@ impl LocalFileSystem {
     /// are not coordinated and can return before a directory they created is durable. For the
     /// same reason, stores with different `fsync` settings must not share a root. Directories
     /// moved or re-targeted outside the store (a rename, a symlink change) are not detected.
+    /// A create-mode put or copy (so also `rename_if_not_exists`) that finds its object already
+    /// present fsyncs every directory from the object's up to the root before it reports
+    /// `AlreadyExists`, whichever store made them, and a failed fsync is reported instead: a
+    /// caller adopting that object knows its entry is durable.
     ///
     /// On other Unix targets the store keeps no such state: every durable write fsyncs each
     /// directory from the written entry's parent up to and including the store root, so a
@@ -1902,6 +1906,7 @@ mod tests {
     /// The store's directory-handle cache.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     mod dir_cache_tests {
+        use std::ffi::OsString;
         use std::os::unix::fs::MetadataExt;
         use std::sync::atomic::Ordering;
 
@@ -2436,6 +2441,99 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, crate::Error::AlreadyExists { .. }));
             assert!(!cached(&store, "a/b").is_dirty());
+        }
+
+        /// A create-mode publish whose directory fsync failed left its entry, and the directory
+        /// it made, in place. A retry from another store on the root (clean handles) finds the
+        /// name taken and fsyncs every directory up to the root, the entry in place, before it
+        /// reports `AlreadyExists`; while a fsync keeps failing, that failure is reported instead.
+        #[tokio::test]
+        async fn fsync_already_exists_syncs_the_chain_from_another_store() {
+            use super::probes::SYNCED_DIRS;
+
+            let tmp = TempDir::new().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            let store = fsync_store(&tmp);
+            let (source, f, g) = (
+                Path::from("source"),
+                Path::from("a/b/f"),
+                Path::from("a/b/g"),
+            );
+            store.put(&source, "0".into()).await.unwrap();
+            store.put(&Path::from("a/x"), "0".into()).await.unwrap();
+            let a = cached(&store, "a");
+
+            let recorded = || SYNCED_DIRS.lock().unwrap_or_else(|e| e.into_inner()).len();
+            // Each of the root, `a` and `a/b` fsynced exactly once since `from`, with the entry on
+            // the way to `entry` in place.
+            let assert_chain_synced_once = |from: usize, entry: &str| {
+                let synced: Vec<(PathBuf, Vec<OsString>)> =
+                    SYNCED_DIRS.lock().unwrap_or_else(|e| e.into_inner())[from..]
+                        .iter()
+                        .filter(|s| s.dir.starts_with(&root))
+                        .map(|s| (s.dir.clone(), s.entries.clone()))
+                        .collect();
+                for (dir, entry) in [
+                    (root.clone(), "a"),
+                    (root.join("a"), "b"),
+                    (root.join("a/b"), entry),
+                ] {
+                    let of_dir: Vec<_> = synced.iter().filter(|(d, _)| *d == dir).collect();
+                    assert_eq!(of_dir.len(), 1, "{dir:?}: {synced:?}");
+                    assert!(
+                        of_dir[0].1.iter().any(|e| e == entry),
+                        "{dir:?}: {synced:?}"
+                    );
+                }
+            };
+
+            // `a` fails to fsync: `a/b` (made and fsynced) and its entries are in place, `a` and
+            // the root are left unsynced.
+            fail_syncs(&a, true);
+            let err = store
+                .put_opts(&f, "1".into(), PutMode::Create.into())
+                .await
+                .unwrap_err();
+            assert!(matches!(local_error(err), Error::UnableToSyncFile { .. }));
+            let err = store.copy_if_not_exists(&source, &g).await.unwrap_err();
+            assert!(matches!(local_error(err), Error::UnableToSyncFile { .. }));
+            fail_syncs(&a, false);
+            assert_eq!(fs::read(root.join("a/b/f")).unwrap(), b"1");
+            assert_eq!(fs::read(root.join("a/b/g")).unwrap(), b"0");
+
+            let other = fsync_store(&tmp);
+            let from = recorded();
+            let err = other
+                .put_opts(&f, "2".into(), PutMode::Create.into())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, crate::Error::AlreadyExists { .. }), "{err}");
+            assert_chain_synced_once(from, "f");
+            let from = recorded();
+            let err = other.copy_if_not_exists(&source, &g).await.unwrap_err();
+            assert!(matches!(err, crate::Error::AlreadyExists { .. }), "{err}");
+            assert_chain_synced_once(from, "g");
+            let from = recorded();
+            let err = other.rename_if_not_exists(&source, &f).await.unwrap_err();
+            assert!(matches!(err, crate::Error::AlreadyExists { .. }), "{err}");
+            assert_chain_synced_once(from, "f");
+            assert!(!cached(&other, "").is_dirty());
+            assert!(!cached(&other, "a").is_dirty());
+            assert_eq!(read(&other, "source").await, Bytes::from("0"));
+            assert_eq!(fs::read(root.join("a/b/f")).unwrap(), b"1");
+
+            // A fsync that keeps failing is reported in place of `AlreadyExists`.
+            let b = cached(&other, "a/b");
+            fail_syncs(&b, true);
+            let err = other
+                .put_opts(&f, "3".into(), PutMode::Create.into())
+                .await
+                .unwrap_err();
+            assert!(matches!(local_error(err), Error::UnableToSyncFile { .. }));
+            let err = other.copy_if_not_exists(&source, &g).await.unwrap_err();
+            assert!(matches!(local_error(err), Error::UnableToSyncFile { .. }));
+            fail_syncs(&b, false);
+            assert_eq!(fs::read_dir(root.join("a/b")).unwrap().count(), 2);
         }
 
         /// A handle an operation holds is never evicted, so a write after it still sees the
