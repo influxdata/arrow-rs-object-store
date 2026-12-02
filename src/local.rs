@@ -383,6 +383,15 @@ impl LocalFileSystem {
     /// `AlreadyExists`, whichever store made them, and a failed fsync is reported instead: a
     /// caller adopting that object knows its entry is durable.
     ///
+    /// On Linux a create-mode put ([`PutMode::Create`]) into a directory that already existed
+    /// writes an unnamed file (`O_TMPFILE`) and links it in, instead of staging a `name#N` entry.
+    /// Where the kernel or file system refuses a step of that (`O_TMPFILE` needs the file
+    /// system's support; linking by descriptor may need a privilege the process lacks), the
+    /// store falls back to linking through `/proc/self/fd` or to the named entry, with the same
+    /// result, and keeps the fallback for its lifetime. Each such downgrade is logged once per
+    /// store at `tracing` level `WARN` (target `object_store::local::dir_cache`), with the store
+    /// root, the directory, the errors and the modes before and after.
+    ///
     /// On other Unix targets the store keeps no such state: every durable write fsyncs each
     /// directory from the written entry's parent up to and including the store root, so a
     /// directory another call created or failed to fsync is covered by the next write under it.
@@ -1225,13 +1234,21 @@ fn staged_metadata(file: &File, src: &std::path::Path) -> Result<Metadata> {
 /// closes it, checking for close errors that dropping the [`File`] would silently ignore.
 fn sync_and_close(file: File, path: &std::path::Path, fsync: bool) -> Result<()> {
     if fsync {
-        file.sync_all().map_err(|source| Error::UnableToSyncFile {
-            source,
-            path: path.into(),
-        })?;
+        sync_file(&file, path)?;
     }
     close_file(file).map_err(|source| Error::UnableToCopyDataToFile { source })?;
     Ok(())
+}
+
+/// Flushes the freshly-written `file`'s contents to disk.
+fn sync_file(file: &File, path: &std::path::Path) -> Result<()> {
+    file.sync_all().map_err(|source| {
+        Error::UnableToSyncFile {
+            source,
+            path: path.into(),
+        }
+        .into()
+    })
 }
 
 /// Fsyncs the parent directory of `path` so a change to its directory entries (e.g. one just made
@@ -2434,7 +2451,8 @@ mod tests {
             let location = Path::from("a/b/f");
             store.put(&location, "x".into()).await.unwrap();
 
-            // Creates and removes a staging file in `a/b` before failing.
+            // Finds the name taken (through an unnamed file, `a/b` being cached) and fsyncs
+            // `a/b` before failing.
             let err = store
                 .put_opts(&location, "y".into(), PutMode::Create.into())
                 .await
@@ -2536,6 +2554,308 @@ mod tests {
             assert_eq!(fs::read_dir(root.join("a/b")).unwrap().count(), 2);
         }
 
+        /// The downgrade warnings recorded by [`warnings`] so far, as `target` and fields.
+        static WARNINGS: std::sync::Mutex<Vec<(String, String)>> =
+            std::sync::Mutex::new(Vec::new());
+
+        /// Installs a `tracing` subscriber recording every `WARN` into [`WARNINGS`], once per
+        /// process, and returns the recorded warnings whose fields contain `root`.
+        fn warnings(root: &std::path::Path) -> Vec<(String, String)> {
+            use std::fmt::Write as _;
+
+            struct Recorder;
+            struct Fields(String);
+
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    let _ = write!(self.0, "{}={:?} ", field.name(), value);
+                }
+            }
+
+            impl tracing::Subscriber for Recorder {
+                fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                    *metadata.level() <= tracing::Level::WARN
+                }
+                fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                    tracing::span::Id::from_u64(1)
+                }
+                fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+                fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+                fn event(&self, event: &tracing::Event<'_>) {
+                    let mut fields = Fields(String::new());
+                    event.record(&mut fields);
+                    WARNINGS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((event.metadata().target().to_string(), fields.0));
+                }
+                fn enter(&self, _: &tracing::span::Id) {}
+                fn exit(&self, _: &tracing::span::Id) {}
+            }
+
+            static INSTALL: std::sync::Once = std::sync::Once::new();
+            INSTALL.call_once(|| {
+                tracing::subscriber::set_global_default(Recorder).unwrap();
+            });
+            let root = root.to_string_lossy().to_string();
+            WARNINGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(_, fields)| fields.contains(&root))
+                .cloned()
+                .collect()
+        }
+
+        async fn create(store: &LocalFileSystem, location: &str, data: &str) -> Result<PutResult> {
+            store
+                .put_opts(
+                    &Path::from(location),
+                    data.to_string().into(),
+                    PutMode::Create.into(),
+                )
+                .await
+        }
+
+        /// A create stages an unnamed file only in a directory that existed before the call:
+        /// one this call made, or found made by another call between its open and its `mkdirat`,
+        /// takes the named entry.
+        #[tokio::test]
+        async fn fsync_create_stages_an_unnamed_file_only_in_an_existing_directory() {
+            use crate::local::dir_cache::CreateStaging::{Named, Unnamed};
+
+            let tmp = TempDir::new().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            let store = fsync_store(&tmp);
+            let cache = &store.config.dirs;
+            assert_eq!(cache.create_staging(), Unnamed);
+            assert!(warnings(&root).is_empty(), "installs the recorder");
+
+            // Made by this call.
+            create(&store, "a/f", "1").await.unwrap();
+            assert_eq!(cache.take_routes(), [Named]);
+            // Cached.
+            create(&store, "a/g", "2").await.unwrap();
+            assert_eq!(cache.take_routes(), [Unnamed]);
+            let a = cached(&store, "a");
+            assert_eq!(fs::read_dir(a.path()).unwrap().count(), 2);
+            assert!(!a.is_dirty());
+            // Opened as existing, by another store.
+            let other = fsync_store(&tmp);
+            create(&other, "a/h", "3").await.unwrap();
+            assert_eq!(other.config.dirs.take_routes(), [Unnamed]);
+            // Made by another call between this call's open and its `mkdirat`.
+            cache.set_before_mkdir(Some(Box::new(|dir| fs::create_dir(dir).unwrap())));
+            create(&store, "b/f", "4").await.unwrap();
+            cache.set_before_mkdir(None);
+            assert_eq!(cache.take_routes(), [Named]);
+            create(&store, "b/g", "5").await.unwrap();
+            assert_eq!(cache.take_routes(), [Unnamed]);
+
+            for (location, data) in [("a/f", "1"), ("a/g", "2"), ("a/h", "3"), ("b/f", "4")] {
+                assert_eq!(read(&store, location).await, Bytes::from(data));
+            }
+            assert_eq!(cache.create_staging(), Unnamed);
+            assert!(warnings(&root).is_empty());
+        }
+
+        /// A store whose unnamed staging is refused at some step falls back, within the call, to
+        /// linking through procfs or to a named staging entry, remembers that, and warns once per
+        /// step it moves down.
+        #[tokio::test]
+        async fn fsync_create_falls_back_when_unnamed_staging_is_refused() {
+            use crate::local::dir_cache::CreateStaging::{Named, Unnamed, UnnamedViaProc};
+            use crate::local::dir_cache::Refusal;
+
+            let steps = [
+                (vec![Refusal::Open], vec![Named]),
+                (vec![Refusal::LinkByFd], vec![UnnamedViaProc]),
+                (vec![Refusal::Link], vec![Named]),
+                (
+                    vec![Refusal::LinkByFd, Refusal::Link],
+                    vec![UnnamedViaProc, Named],
+                ),
+            ];
+            for (refusals, expected) in steps {
+                let tmp = TempDir::new().unwrap();
+                let root = fs::canonicalize(tmp.path()).unwrap();
+                let store = fsync_store(&tmp);
+                let cache = &store.config.dirs;
+                fs::create_dir(root.join("a")).unwrap();
+                assert!(warnings(&root).is_empty(), "installs the recorder");
+                let mut files = 0;
+                for (step, (refusal, &mode)) in refusals.iter().zip(&expected).enumerate() {
+                    cache.refuse(Some(*refusal));
+                    files += 1;
+                    create(&store, &format!("a/f{files}"), "x").await.unwrap();
+                    assert_eq!(cache.create_staging(), mode, "{refusal:?}");
+                    assert_eq!(cache.take_routes(), [mode], "{refusal:?}");
+                    let warned = warnings(&root);
+                    assert_eq!(warned.len(), step + 1, "{refusal:?}: {warned:?}");
+                    let (target, fields) = warned.last().unwrap();
+                    assert_eq!(target, "object_store::local::dir_cache");
+                    assert!(fields.contains(&format!("to={mode:?}")), "{fields}");
+                    assert!(fields.contains("dir="), "{fields}");
+                    assert!(fields.contains("error="), "{fields}");
+                    if *refusal == Refusal::Link && fields.contains("from=Unnamed ") {
+                        // Both refused links are reported.
+                        assert_eq!(fields.matches("No such file").count(), 2, "{fields}");
+                    }
+
+                    // Still refused: the same route again, without another warning.
+                    files += 1;
+                    create(&store, &format!("a/f{files}"), "x").await.unwrap();
+                    assert_eq!(cache.take_routes(), [mode]);
+                    assert_eq!(warnings(&root).len(), step + 1);
+                    // An existing name is still reported, with the directory fsynced.
+                    let a = cached(&store, "a");
+                    let before = fsyncs(&a);
+                    let err = create(&store, "a/f1", "y").await.unwrap_err();
+                    assert!(matches!(err, crate::Error::AlreadyExists { .. }), "{err}");
+                    assert_eq!(fsyncs(&a), before + 1);
+                    assert!(!a.is_dirty());
+                    assert_eq!(cache.take_routes(), [mode]);
+                }
+                // The choice stays once the refusal is gone.
+                cache.refuse(None);
+                let last = *expected.last().unwrap();
+                create(&store, "a/g", "z").await.unwrap();
+                assert_eq!(cache.create_staging(), last);
+                assert_eq!(cache.take_routes(), [last]);
+                assert_eq!(warnings(&root).len(), expected.len());
+                assert_eq!(fs::read_dir(root.join("a")).unwrap().count(), files + 1);
+                assert_eq!(read(&store, "a/g").await, Bytes::from("z"));
+                assert_eq!(fsync_store(&tmp).config.dirs.create_staging(), Unnamed);
+            }
+        }
+
+        /// A refused step downgrades the store only once the route fallen back to has
+        /// succeeded in the same call: one that fails too, or finds the name taken, leaves the
+        /// choice alone.
+        #[tokio::test]
+        async fn fsync_create_downgrades_only_after_the_fallback_succeeded() {
+            use crate::local::dir_cache::CreateStaging::Unnamed;
+            use crate::local::dir_cache::Refusal;
+
+            let tmp = TempDir::new().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            let store = fsync_store(&tmp);
+            let cache = &store.config.dirs;
+            assert!(warnings(&root).is_empty(), "installs the recorder");
+            create(&store, "a/f", "1").await.unwrap();
+            cache.take_routes();
+
+            for refusal in [Refusal::Open, Refusal::LinkByFd, Refusal::Link] {
+                cache.refuse(Some(refusal));
+                let err = create(&store, "a/f", "2").await.unwrap_err();
+                assert!(matches!(err, crate::Error::AlreadyExists { .. }), "{err}");
+                assert_eq!(cache.create_staging(), Unnamed, "{refusal:?}");
+                assert!(!cached(&store, "a").is_dirty());
+            }
+            cache.refuse(None);
+            assert!(warnings(&root).is_empty());
+            assert_eq!(read(&store, "a/f").await, Bytes::from("1"));
+            assert_eq!(fs::read_dir(root.join("a")).unwrap().count(), 1);
+        }
+
+        /// A link refused in a directory that was removed meanwhile is a stale handle, retried
+        /// from the root, not a refusal: a directory that keeps looking removed ends the put
+        /// with `NotFound`, and the store's staging stays as it was.
+        #[tokio::test]
+        async fn fsync_create_checks_for_a_stale_directory_before_a_refused_link() {
+            use crate::local::dir_cache::CreateStaging::Unnamed;
+            use crate::local::dir_cache::Refusal;
+
+            let tmp = TempDir::new().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            let store = fsync_store(&tmp);
+            let cache = &store.config.dirs;
+            assert!(warnings(&root).is_empty(), "installs the recorder");
+            fs::create_dir(root.join("a")).unwrap();
+
+            cache.refuse(Some(Refusal::LinkByFd));
+            cache.force_stale(true);
+            let err = create(&store, "a/f", "1").await.unwrap_err();
+            cache.force_stale(false);
+            cache.refuse(None);
+            assert!(matches!(err, crate::Error::NotFound { .. }), "{err}");
+            assert_eq!(cache.create_staging(), Unnamed);
+            assert!(cache.take_routes().is_empty());
+            assert!(warnings(&root).is_empty());
+            assert_eq!(fs::read_dir(root.join("a")).unwrap().count(), 0);
+        }
+
+        /// A create whose directory fsync failed left its entry in place. The retry, from the
+        /// same store or another one on the root, finds the name taken and fsyncs the directory
+        /// with the entry in place before it reports `AlreadyExists`; while the fsync keeps
+        /// failing, that failure is reported instead.
+        #[tokio::test]
+        async fn fsync_create_already_exists_syncs_the_directory_of_the_unnamed_file() {
+            use super::probes::SYNCED_DIRS;
+            use crate::local::dir_cache::CreateStaging::Unnamed;
+
+            let tmp = TempDir::new().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            let store = fsync_store(&tmp);
+            fs::create_dir(root.join("a")).unwrap();
+            let file = root.join("a/f");
+
+            // Exactly one fsync of `a` since `from`, with `f` in place.
+            let synced_with_entry = |from: usize| {
+                let of_a: Vec<Vec<OsString>> =
+                    SYNCED_DIRS.lock().unwrap_or_else(|e| e.into_inner())[from..]
+                        .iter()
+                        .filter(|s| s.dir == file.parent().unwrap())
+                        .map(|s| s.entries.clone())
+                        .collect();
+                of_a.len() == 1 && of_a[0].iter().any(|e| e == "f")
+            };
+            let recorded = || SYNCED_DIRS.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+            // Resolves `a` before the fsync is made to fail.
+            create(&store, "a/other", "0").await.unwrap();
+            let a = cached(&store, "a");
+            fail_syncs(&a, true);
+            let err = create(&store, "a/f", "1").await.unwrap_err();
+            assert!(matches!(local_error(err), Error::UnableToSyncFile { .. }));
+            assert_eq!(fs::read(&file).unwrap(), b"1");
+            assert_eq!(store.config.dirs.take_routes(), [Unnamed, Unnamed]);
+
+            // The same store: the handle is still owed the fsync.
+            let err = create(&store, "a/f", "2").await.unwrap_err();
+            assert!(matches!(local_error(err), Error::UnableToSyncFile { .. }));
+            fail_syncs(&a, false);
+            let (before, from) = (fsyncs(&a), recorded());
+            let err = create(&store, "a/f", "3").await.unwrap_err();
+            assert!(matches!(err, crate::Error::AlreadyExists { .. }), "{err}");
+            assert_eq!(fsyncs(&a), before + 1);
+            assert!(!a.is_dirty());
+            assert!(synced_with_entry(from));
+
+            // Another store on the root: its handle is clean, and still fsyncs.
+            let other = fsync_store(&tmp);
+            create(&other, "a/g", "0").await.unwrap();
+            let a2 = cached(&other, "a");
+            assert!(!a2.is_dirty());
+            fail_syncs(&a2, true);
+            let err = create(&other, "a/f", "4").await.unwrap_err();
+            assert!(matches!(local_error(err), Error::UnableToSyncFile { .. }));
+            fail_syncs(&a2, false);
+            let (before, from) = (fsyncs(&a2), recorded());
+            let err = create(&other, "a/f", "5").await.unwrap_err();
+            assert!(matches!(err, crate::Error::AlreadyExists { .. }), "{err}");
+            assert_eq!(fsyncs(&a2), before + 1);
+            assert!(!a2.is_dirty());
+            assert!(synced_with_entry(from));
+            assert_eq!(other.config.dirs.take_routes(), [Unnamed; 3]);
+            assert_eq!(fs::read(&file).unwrap(), b"1");
+            assert_eq!(fs::read_dir(root.join("a")).unwrap().count(), 3);
+        }
+
         /// A handle an operation holds is never evicted, so a write after it still sees the
         /// changes it records.
         #[tokio::test]
@@ -2596,7 +2916,7 @@ mod tests {
             assert!(matches!(err, DirError::Stale { dir } if Arc::ptr_eq(&dir, &b1)));
             assert!(Arc::ptr_eq(
                 &c2,
-                &cache.child(&b2, key, name, false).unwrap()
+                &cache.child(&b2, key, name, false).unwrap().0
             ));
         }
 
