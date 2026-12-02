@@ -209,20 +209,41 @@ impl DirHandle {
     /// A removed directory keeps its inode while this descriptor is open, with no links left.
     /// Only a successful `fstat` counts: some filesystems do not report links.
     fn is_removed(&self) -> bool {
-        fstat(&self.fd).is_ok_and(|s| s.st_nlink == 0)
+        uninterrupted(|| fstat(&self.fd)).is_ok_and(|s| s.st_nlink == 0)
     }
 
     /// Whether `path` still names this directory. A directory moved elsewhere is not removed,
     /// so only this tells its handle from the one at its old path.
     fn is_current(&self) -> bool {
-        stat(&self.path)
+        uninterrupted(|| stat(&self.path))
             .map(|named| (named.st_dev, named.st_ino) == self.inode)
             .unwrap_or(false)
     }
 }
 
 fn inode_of(fd: &File) -> nix::Result<Inode> {
-    fstat(fd).map(|s| (s.st_dev, s.st_ino))
+    uninterrupted(|| fstat(fd)).map(|s| (s.st_dev, s.st_ino))
+}
+
+/// Opens the directory `name` in `dir`.
+fn open_dir(dir: &File, name: &OsStr) -> nix::Result<OwnedFd> {
+    uninterrupted(|| openat(dir, name, DIR_FLAGS, Mode::empty()))
+}
+
+/// Runs the system call `op` again while a signal interrupts it (`EINTR`). Only for a call
+/// whose repetition is harmless if the interrupted attempt had in fact completed: opening a
+/// directory or an unnamed file, `fstat`, `stat`, and `mkdirat`, whose `EEXIST` the caller
+/// treats as made by another. A call that changes an entry once (`linkat`, `renameat`,
+/// `unlinkat`, an `O_EXCL` create) is not repeated: its second attempt would report the first
+/// one's change as `EEXIST` or `ENOENT`. The handle fsync needs nothing: `File::sync_all`
+/// retries `EINTR` itself.
+fn uninterrupted<T>(mut op: impl FnMut() -> nix::Result<T>) -> nix::Result<T> {
+    loop {
+        match op() {
+            Err(Errno::EINTR) => continue,
+            result => return result,
+        }
+    }
 }
 
 struct Changing<'a> {
@@ -458,7 +479,8 @@ impl DirCache {
             dir: self.root.clone(),
             source: e.into(),
         };
-        let fd = match open(&self.root, DIR_FLAGS, Mode::empty()) {
+        let open_root = || uninterrupted(|| open(&self.root, DIR_FLAGS, Mode::empty()));
+        let fd = match open_root() {
             Err(Errno::ENOENT) => {
                 // Creates and fsyncs every missing ancestor and the first existing one.
                 super::create_parent_dirs(&self.root.join("#"), Errno::ENOENT.into(), true)
@@ -466,7 +488,7 @@ impl DirCache {
                         dir: self.root.clone(),
                         source: io::Error::other(e),
                     })?;
-                open(&self.root, DIR_FLAGS, Mode::empty()).map_err(open_error)?
+                open_root().map_err(open_error)?
             }
             other => other.map_err(open_error)?,
         };
@@ -527,27 +549,27 @@ impl DirCache {
         };
         let mut attempts = 0;
         let fd = loop {
-            match openat(&parent.fd, name, DIR_FLAGS, Mode::empty()) {
+            match open_dir(&parent.fd, name) {
                 Ok(fd) => break fd,
                 Err(Errno::ENOENT) if create => {}
                 Err(e) => return Err(open_error(e)),
             }
             // The entry change is recorded on the parent before it becomes visible.
             let made = parent
-                .change(
-                    |fd| match mkdirat(fd, name, Mode::from_bits_truncate(0o777)) {
+                .change(|fd| {
+                    match uninterrupted(|| mkdirat(fd, name, Mode::from_bits_truncate(0o777))) {
                         Ok(()) => Ok(true),
                         Err(Errno::EEXIST) => Ok(false),
                         Err(e) => Err(e),
-                    },
-                )
+                    }
+                })
                 .map_err(|e| {
                     self.stale(parent, e).unwrap_or_else(|| DirError::Create {
                         dir: path.clone(),
                         source: e.into(),
                     })
                 })?;
-            match openat(&parent.fd, name, DIR_FLAGS, Mode::empty()) {
+            match open_dir(&parent.fd, name) {
                 Ok(fd) => break fd,
                 // Removed again since this call made it: make it again, a bounded number of times.
                 Err(Errno::ENOENT) if made && attempts < CREATE_ATTEMPTS => attempts += 1,
@@ -721,4 +743,31 @@ pub(super) fn unlink_unsynced(dir: &DirHandle, name: &OsStr) -> nix::Result<()> 
 /// fsyncs the directories it removes, and whoever recreates one records that.
 pub(super) fn rmdir_in(dir: &DirHandle, name: &OsStr) -> nix::Result<()> {
     unlinkat(&dir.fd, name, UnlinkatFlags::RemoveDir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Interruptions are retried; any other result ends the call.
+    #[test]
+    fn uninterrupted_retries_eintr_only() {
+        let mut calls = 0;
+        let value = uninterrupted(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(Errno::EINTR)
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(value, Ok(3));
+
+        let mut calls = 0;
+        let error = uninterrupted(|| {
+            calls += 1;
+            Err::<(), _>(Errno::ENOENT)
+        });
+        assert_eq!((error, calls), (Err(Errno::ENOENT), 1));
+    }
 }
