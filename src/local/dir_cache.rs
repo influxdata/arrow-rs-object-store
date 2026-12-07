@@ -55,7 +55,7 @@ const DIR_FLAGS: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_CLOEXEC);
 
 /// A directory's identity: device and inode.
-type Inode = (u64, u64);
+type Inode = (nix::libc::dev_t, nix::libc::ino_t);
 
 /// Why an operation through the cache failed.
 #[derive(Debug)]
