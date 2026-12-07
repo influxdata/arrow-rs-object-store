@@ -132,7 +132,7 @@ pub(crate) enum Error {
     #[cfg(target_os = "linux")]
     #[error(
         "Unable to sync the directory holding the store root, {}: {}; \
-         LocalFileSystem::with_best_effort_root_parent_sync(true) skips it",
+         LocalFileSystem::with_best_effort_root_parent_sync(true) skips a permission error here",
         path.display(),
         source
     )]
