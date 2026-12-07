@@ -51,11 +51,11 @@ use crate::{CopyMode, CopyOptions, RenameOptions, RenameTargetMode};
 // keeps the path-based code below, which fsyncs every directory from a published entry up to the
 // store root instead (see [`fsync_dirs_to_root`]). Every `cfg` on this condition belongs to this
 // gate.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 mod dir_cache;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 mod durable;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 use dir_cache::DirCache;
 
 /// A specialized `Error` for filesystem object store-related errors
@@ -129,7 +129,7 @@ pub(crate) enum Error {
     #[error("Unable to sync data to disk for {}: {}", path.display(), source)]
     UnableToSyncFile { source: io::Error, path: PathBuf },
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     #[error(
         "Unable to sync the directory holding the store root, {}: {}; \
          LocalFileSystem::with_best_effort_root_parent_sync(true) skips it",
@@ -283,20 +283,20 @@ pub struct LocalFileSystem {
 struct Config {
     root: Url,
     /// Directory handles for durable writes; used only with `fsync`.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     dirs: DirCache,
 }
 
 impl Config {
     fn new(root: Url) -> Result<Self> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         let dirs = DirCache::new(
             root.to_file_path()
                 .map_err(|_| Error::InvalidUrl { url: root.clone() })?,
         );
         Ok(Self {
             root,
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(target_os = "linux")]
             dirs,
         })
     }
@@ -412,11 +412,11 @@ impl LocalFileSystem {
 
     /// The store root when the path-based code makes writes durable (`with_fsync`): it fsyncs
     /// the directories from a published entry's parent up to the root. `None` with `fsync` off,
-    /// and on Linux/Android, where durable writes go through the directory handles instead.
+    /// and on Linux, where durable writes go through the directory handles instead.
     fn sync_root(&self) -> Result<Option<PathBuf>> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         return Ok(None);
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(target_os = "linux"))]
         self.fsync.then(|| self.config.root_path()).transpose()
     }
 }
@@ -519,11 +519,11 @@ impl ObjectStore for LocalFileSystem {
         let path = self.path_to_filesystem(location)?;
         let fsync = self.fsync;
         let sync_root = self.sync_root()?;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         let (config, best_effort_root) =
             (Arc::clone(&self.config), self.best_effort_root_parent_sync);
         maybe_spawn_blocking(move || {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(target_os = "linux")]
             if fsync {
                 return durable::put(&config, best_effort_root, &path, payload, &opts.mode);
             }
@@ -566,7 +566,7 @@ impl ObjectStore for LocalFileSystem {
         }
 
         let dest = self.path_to_filesystem(location)?;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         if self.fsync {
             let (config, best_effort_root) =
                 (Arc::clone(&self.config), self.best_effort_root_parent_sync);
@@ -721,7 +721,7 @@ impl ObjectStore for LocalFileSystem {
         let to = self.path_to_filesystem(to)?;
         let fsync = self.fsync;
 
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         if fsync {
             let (config, best_effort_root) =
                 (Arc::clone(&self.config), self.best_effort_root_parent_sync);
@@ -822,7 +822,7 @@ impl ObjectStore for LocalFileSystem {
                 let from = self.path_to_filesystem(from)?;
                 let to = self.path_to_filesystem(to)?;
                 let fsync = self.fsync;
-                #[cfg(any(target_os = "linux", target_os = "android"))]
+                #[cfg(target_os = "linux")]
                 if fsync {
                     let (config, best_effort_root) =
                         (Arc::clone(&self.config), self.best_effort_root_parent_sync);
@@ -893,11 +893,11 @@ impl LocalFileSystem {
     ) -> Result<()> {
         let (fsync, sync, best_effort_root) = durable;
         let path = config.path_to_filesystem(location)?;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         if fsync {
             return durable::delete(&config, best_effort_root, &path, automatic_cleanup, sync);
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(target_os = "linux"))]
         let _ = (fsync, best_effort_root);
         if let Err(e) = std::fs::remove_file(&path) {
             Err(match e.kind() {
@@ -1330,7 +1330,7 @@ enum Staged {
     /// Its path; published and removed by path.
     Path(PathBuf),
     /// Its entry in the store's directory handles.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     Durable(durable::Upload),
 }
 
@@ -1339,7 +1339,7 @@ impl Staged {
         match self {
             Self::Path(src) => std::fs::remove_file(&src)
                 .map_err(|source| Error::UnableToDeleteFile { source, path: src }.into()),
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(target_os = "linux")]
             Self::Durable(upload) => upload.discard(),
         }
     }
@@ -1404,7 +1404,7 @@ impl MultipartUpload for LocalUpload {
                 Staged::Path(src) => {
                     finish_staged_rename(file, &src, &s.dest, sync_root.as_deref())?
                 }
-                #[cfg(any(target_os = "linux", target_os = "android"))]
+                #[cfg(target_os = "linux")]
                 Staged::Durable(upload) => upload.complete(file)?,
             };
 
@@ -1904,7 +1904,7 @@ mod tests {
     }
 
     /// The store's directory-handle cache.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     mod dir_cache_tests {
         use std::ffi::OsString;
         use std::os::unix::fs::MetadataExt;
@@ -2845,10 +2845,7 @@ mod tests {
     /// The path-based code fsyncs the source directory of a create-mode rename after removing
     /// the source; a directory that cannot be opened fails that fsync.
     #[tokio::test]
-    #[cfg(all(
-        target_family = "unix",
-        not(any(target_os = "linux", target_os = "android"))
-    ))]
+    #[cfg(all(target_family = "unix", not(target_os = "linux")))]
     async fn fsync_rename_if_not_exists_propagates_source_delete_sync_error() {
         let root = TempDir::new().unwrap();
         let integration = LocalFileSystem::new_with_prefix(root.path())
@@ -2885,10 +2882,7 @@ mod tests {
 
     /// The path-based code of the targets without the directory-handle cache: every durable
     /// publish fsyncs the directories from the written entry's parent up to the store root.
-    #[cfg(all(
-        target_family = "unix",
-        not(any(target_os = "linux", target_os = "android"))
-    ))]
+    #[cfg(all(target_family = "unix", not(target_os = "linux")))]
     mod dir_chain_tests {
         use std::future::Future;
 
