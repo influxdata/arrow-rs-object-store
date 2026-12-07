@@ -1911,7 +1911,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         use super::*;
-        use crate::local::dir_cache::{DirError, DirHandle};
+        use crate::local::dir_cache::{CREATE_ATTEMPTS, DirError, DirHandle};
 
         fn fsync_store(root: &TempDir) -> LocalFileSystem {
             LocalFileSystem::new_with_prefix(root.path())
@@ -2725,6 +2725,50 @@ mod tests {
 
             store.delete(&Path::from("a/f")).await.unwrap();
             assert_eq!(fs::read_dir(tmp.path().join("a")).unwrap().count(), 0);
+        }
+
+        /// Another call makes the missing directory between this write's failed open and its
+        /// `mkdirat`, and the directory is removed again (a clean-up) before this write opens it:
+        /// the write makes it again instead of failing.
+        #[tokio::test]
+        async fn fsync_write_remakes_a_directory_another_call_made_and_lost() {
+            let tmp = TempDir::new().unwrap();
+            let store = fsync_store(&tmp);
+            let cache = &store.config.dirs;
+
+            cache.race_creation(1, 1);
+            let result = store.put(&Path::from("a/f"), "1".into()).await;
+            assert_eq!(cache.pending_races(), (0, 0), "the race did not happen");
+            result.unwrap();
+            assert_eq!(read(&store, "a/f").await, Bytes::from("1"));
+        }
+
+        /// A directory removed after every creation, whether this write's or another call's,
+        /// ends the write with a creation error after a bounded number of attempts.
+        #[tokio::test]
+        async fn fsync_write_remakes_a_vanishing_directory_a_bounded_number_of_times() {
+            let tmp = TempDir::new().unwrap();
+            let store = fsync_store(&tmp);
+            let cache = &store.config.dirs;
+
+            for make_before in [0, usize::MAX] {
+                cache.race_creation(make_before, usize::MAX);
+                let err = store.put(&Path::from("a/f"), "1".into()).await.unwrap_err();
+                let (_, remove_after) = cache.pending_races();
+                cache.race_creation(0, 0);
+                match local_error(err) {
+                    Error::UnableToCreateDir { path, source } => {
+                        assert_eq!(path, tmp.path().join("a"));
+                        assert_eq!(source.raw_os_error(), Some(nix::libc::ENOENT));
+                    }
+                    e => panic!("expected the creation to fail, got {e}"),
+                }
+                assert_eq!(usize::MAX - remove_after, CREATE_ATTEMPTS + 1);
+                assert!(!tmp.path().join("a").exists());
+            }
+
+            store.put(&Path::from("a/f"), "1".into()).await.unwrap();
+            assert_eq!(read(&store, "a/f").await, Bytes::from("1"));
         }
 
         /// A store whose root sits under a directory it may traverse but not open fails every

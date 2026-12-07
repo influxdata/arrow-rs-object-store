@@ -29,6 +29,8 @@ use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -46,7 +48,7 @@ const CAPACITY: usize = 4096;
 const MIN_CAPACITY: usize = 16;
 
 /// Attempts to make a directory that keeps disappearing between its creation and its open.
-const CREATE_ATTEMPTS: usize = 16;
+pub(super) const CREATE_ATTEMPTS: usize = 16;
 
 const DIR_FLAGS: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
@@ -79,6 +81,12 @@ pub(super) struct DirCache {
     /// Makes every `ENOENT` look like a removed directory.
     #[cfg(test)]
     force_stale: AtomicBool,
+    /// Another call racing `child`: how many more times it makes the directory just before
+    /// `mkdirat`, and how many more times it removes the directory just after.
+    #[cfg(test)]
+    race_make_before_mkdir: AtomicUsize,
+    #[cfg(test)]
+    race_remove_after_mkdir: AtomicUsize,
 }
 
 struct Inner {
@@ -273,12 +281,44 @@ impl DirCache {
             root_parent_synced: AtomicBool::new(false),
             #[cfg(test)]
             force_stale: AtomicBool::new(false),
+            #[cfg(test)]
+            race_make_before_mkdir: AtomicUsize::new(0),
+            #[cfg(test)]
+            race_remove_after_mkdir: AtomicUsize::new(0),
         }
     }
 
     #[cfg(test)]
     pub(super) fn force_stale(&self, on: bool) {
         self.force_stale.store(on, Ordering::Relaxed);
+    }
+
+    /// Simulates another call racing `child`'s creation of a directory: `make_before` more times
+    /// the directory is made just before `mkdirat`, and `remove_after` more times it is removed
+    /// just after.
+    #[cfg(test)]
+    pub(super) fn race_creation(&self, make_before: usize, remove_after: usize) {
+        self.race_make_before_mkdir
+            .store(make_before, Ordering::Relaxed);
+        self.race_remove_after_mkdir
+            .store(remove_after, Ordering::Relaxed);
+    }
+
+    /// The racing calls `race_creation` still owes.
+    #[cfg(test)]
+    pub(super) fn pending_races(&self) -> (usize, usize) {
+        (
+            self.race_make_before_mkdir.load(Ordering::Relaxed),
+            self.race_remove_after_mkdir.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Takes one of `counter`'s remaining firings, if any.
+    #[cfg(test)]
+    fn fire(counter: &AtomicUsize) -> bool {
+        counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
     }
 
     /// `ENOENT` from an entry operation through `dir` means the directory is gone (every entry
@@ -554,12 +594,15 @@ impl DirCache {
                 Err(Errno::ENOENT) if create => {}
                 Err(e) => return Err(open_error(e)),
             }
+            #[cfg(test)]
+            if Self::fire(&self.race_make_before_mkdir) {
+                std::fs::create_dir(&path).unwrap();
+            }
             // The entry change is recorded on the parent before it becomes visible.
-            let made = parent
+            parent
                 .change(|fd| {
                     match uninterrupted(|| mkdirat(fd, name, Mode::from_bits_truncate(0o777))) {
-                        Ok(()) => Ok(true),
-                        Err(Errno::EEXIST) => Ok(false),
+                        Ok(()) | Err(Errno::EEXIST) => Ok(()),
                         Err(e) => Err(e),
                     }
                 })
@@ -569,11 +612,16 @@ impl DirCache {
                         source: e.into(),
                     })
                 })?;
+            #[cfg(test)]
+            if Self::fire(&self.race_remove_after_mkdir) {
+                std::fs::remove_dir(&path).unwrap();
+            }
             match open_dir(&parent.fd, name) {
                 Ok(fd) => break fd,
-                // Removed again since this call made it: make it again, a bounded number of times.
-                Err(Errno::ENOENT) if made && attempts < CREATE_ATTEMPTS => attempts += 1,
-                Err(Errno::ENOENT) if made => {
+                // Removed again since it was made, by this call or another: make it again, a
+                // bounded number of times.
+                Err(Errno::ENOENT) if attempts < CREATE_ATTEMPTS => attempts += 1,
+                Err(Errno::ENOENT) => {
                     return Err(DirError::Create {
                         dir: path.clone(),
                         source: Errno::ENOENT.into(),
